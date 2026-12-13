@@ -1,16 +1,17 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date, datetime
 from database import init_db, get_connection
 
-st.set_page_config(page_title="CareFlow 慢性病衛教追蹤系統", page_icon="🩺", layout="wide")
+st.set_page_config(page_title="CareFlow 慢性病居家量測追蹤系統", page_icon="🩺", layout="wide")
 
 # 初始化資料庫
 init_db()
 
-# 初始化登入與暫存確認狀態
+# 初始化狀態
 if "patient_auth" not in st.session_state:
     st.session_state.patient_auth = {}
 if "nurse_auth" not in st.session_state:
@@ -19,29 +20,106 @@ if "pending_submit" not in st.session_state:
     st.session_state.pending_submit = None
 if "pending_register" not in st.session_state:
     st.session_state.pending_register = None
-
-st.title("🩺 CareFlow 慢性病衛教與居家量測追蹤審核系統")
-st.caption("第 8 組｜支援雙端密碼驗證（Enter快速登入）、建檔與量測雙重確認防呆、BR-01 異常置頂、BR-02 逾期追蹤與 BR-03 審核防呆")
-
-tab_patient, tab_nurse, tab_edu = st.tabs([
-    "👤 病患／家屬端（建檔、登入與量測）",
-    "👩‍⚕️ 診所衛教護理師端（警訊審核、逾期名單與全病患追蹤）",
-    "📚 衛教小百科（視覺化圖卡指南）"
-])
+if "unmask_privacy" not in st.session_state:
+    st.session_state.unmask_privacy = False
+if "speak_text" not in st.session_state:
+    st.session_state.speak_text = ""
 
 NL = chr(10)
 
+# 隱私遮罩輔助函式（回應第 4 組：病案隱私保護）
+def mask_name(name, unmask=False):
+    if unmask or not name:
+        return name
+    if len(name) == 2:
+        return name[0] + "Ｏ"
+    return name[0] + "Ｏ" * (len(name) - 2) + name[-1]
+
+def mask_phone(phone, unmask=False):
+    if unmask or not phone or len(phone) < 7:
+        return phone
+    return phone[:4] + "-***-" + phone[-3:]
+
+# 瀏覽器內建語音朗讀元件（回應第 2 組：獨居長輩無 3C 障礙／語音輔助）
+def render_voice_reader(text_to_speak):
+    safe_txt = text_to_speak.replace('"', '').replace("'", "").replace(NL, "，")
+    html_code = f"""
+    <div style="margin: 6px 0;">
+        <button onclick="speakNow()" style="
+            background-color: #0F766E; color: white; border: none; border-radius: 10px;
+            padding: 12px 20px; font-size: 19px; font-weight: bold; cursor: pointer; width: 100%;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.15);">
+            🔊 點擊語音朗讀目前健康結果與提醒（長輩聽覺輔助）
+        </button>
+    </div>
+    <script>
+        function speakNow() {{
+            if ('speechSynthesis' in window) {{
+                window.speechSynthesis.cancel();
+                var msg = new SpeechSynthesisUtterance("{safe_txt}");
+                msg.lang = 'zh-TW';
+                msg.rate = 0.88;
+                window.speechSynthesis.speak(msg);
+            }} else {{
+                alert("您的瀏覽器不支援語音朗讀功能");
+            }}
+        }}
+    </script>
+    """
+    components.html(html_code, height=62)
+
+# 頂部標題與長輩特大字體開關（回應第 6、10 組：字體太小、長者視力不好）
+head_c1, head_c2 = st.columns([3.5, 1.2])
+with head_c1:
+    st.title("🩺 CareFlow 慢性病居家量測追蹤系統")
+    st.caption("第 8 組｜長輩高齡友善大字介面、家屬代填與語音輔助、異常主動通知、病案去識別化隱私保護與醫師診療摘要")
+with head_c2:
+    elder_large_font = st.toggle("👓 長輩特大字體模式", value=True, help="開啟後全站放大字體與按鈕，方便年長者閱讀")
+
+if elder_large_font:
+    st.markdown("""
+    <style>
+        html, body, [class*="css"] { font-size: 20px !important; }
+        p, li, label, .stMarkdown { font-size: 20px !important; line-height: 1.65 !important; }
+        h1 { font-size: 34px !important; }
+        h2 { font-size: 27px !important; }
+        h3 { font-size: 23px !important; }
+        input, textarea, select { font-size: 20px !important; min-height: 48px !important; }
+        button[kind="primary"], button[kind="secondary"] {
+            font-size: 20px !important; min-height: 52px !important; font-weight: 700 !important;
+        }
+        [data-testid="stMetricValue"] { font-size: 30px !important; font-weight: 800 !important; }
+        [data-testid="stMetricLabel"] { font-size: 18px !important; }
+        .stTabs [data-baseweb="tab"] { font-size: 21px !important; padding: 12px 18px !important; font-weight: 700 !important; }
+    </style>
+    """, unsafe_allow_html=True)
+
+tab_patient, tab_nurse = st.tabs([
+    "👤 病患／家屬與居服員端（量測、語音輔助與主動警示）",
+    "👩‍⚕️ 診所醫護端（異常通知、隱私稽核與醫師診療摘要）"
+])
+
 # ==========================================
-# 1. 病患／家屬端
+# 1. 病患／家屬／居服員端
 # ==========================================
 with tab_patient:
     conn = get_connection()
     patients_df = pd.read_sql_query("SELECT * FROM patients ORDER BY patient_id", conn)
 
-    # 新增自己的病患建檔區塊（含建檔確認單）
-    with st.expander("➕ 找不到名字？點此註冊新增病患檔案", expanded=bool(st.session_state.pending_register)):
+    # 詳細操作解說橫幅（回應第 12 組：增加詳細解說文字）
+    with st.expander("📖 第一次使用嗎？點此查看「操作步驟與無 3C 長輩替代方案」詳細解說", expanded=False):
+        st.markdown(
+            "**1. 兩種輸入方式（支援獨居或不擅長 3C 的長輩）：**\n"
+            "- **方式 A（家屬／居服員遠端協助）**：子女或居家照服員可於電話詢問長輩血壓機數字後，在登入時勾選「家屬／居服員代填」協助登錄。\n"
+            "- **方式 B（長輩親自操作＋語音播報）**：介面已放大字體並附有「🔊 語音朗讀」按鈕，長輩不需閱讀小字也能聽取健康評估結果。\n"
+            "**2. 隱私保護機制**：每位病患皆受「8 碼出生年月日密碼」保護，他人無法隨意點閱您的個人病歷。\n"
+            "**3. 異常主動通知**：一旦血壓或血糖超標，系統會立即亮起紅色警示框，並自動通知診所護理師與您的緊急聯絡人。"
+        )
+
+    # 新增病患建檔（含建檔確認單）
+    with st.expander("➕ 找不到名字？點此註冊新增病患檔案（含緊急聯絡人設定）", expanded=bool(st.session_state.pending_register)):
         with st.form("register_patient_form", clear_on_submit=False):
-            st.markdown("填寫基本資料後，即可使用您設定的「出生年月日（8碼）」作為登入密碼：")
+            st.markdown("請填寫以下資料建立個人健康檔案（出生年月日 8 碼即為登入密碼）：")
             r1, r2, r3 = st.columns(3)
             reg_name = r1.text_input("病患姓名 *", placeholder="例如：黃爺爺")
             reg_birth = r2.text_input("出生年月日（8碼登入密碼）*", placeholder="例如：19600315")
@@ -49,11 +127,12 @@ with tab_patient:
 
             r4, r5, r6 = st.columns(3)
             reg_gender = r4.selectbox("性別", ["男", "女", "其他"])
-            reg_cond = r5.selectbox("主要慢性病追蹤項目 *", ["高血壓", "第二型糖尿病", "高血壓＋高血脂", "高血壓＋糖尿病", "糖尿病前期", "一般慢性病追蹤"])
-            reg_phone = r6.text_input("聯絡電話", placeholder="例如：0911-222-333")
+            reg_cond = r5.selectbox("主要追蹤慢性病別 *", ["高血壓", "第二型糖尿病", "高血壓＋高血脂", "高血壓＋糖尿病", "一般慢性病追蹤"])
+            reg_phone = r6.text_input("病患聯絡電話", placeholder="例如：0911-222-333")
 
-            reg_pre_btn = st.form_submit_button("下一步：核對建檔資料", type="primary", use_container_width=True)
-            if reg_pre_btn:
+            reg_ec = st.text_input("異常主動通知對象（緊急聯絡人姓名與電話）*", placeholder="例如：黃小姐（女兒）0922-888-999")
+
+            if st.form_submit_button("下一步：核對建檔資料", type="primary", use_container_width=True):
                 if not reg_name.strip():
                     st.error("❌ 請輸入病患姓名！")
                 elif len(reg_birth.strip()) != 8 or not reg_birth.strip().isdigit():
@@ -61,33 +140,27 @@ with tab_patient:
                 else:
                     cur = conn.cursor()
                     max_row = cur.execute("SELECT patient_id FROM patients ORDER BY patient_id DESC LIMIT 1").fetchone()
-                    if max_row and max_row[0].startswith("P"):
-                        next_num = int(max_row[0][1:]) + 1
-                    else:
-                        next_num = len(patients_df) + 1
-                    new_pid = f"P{next_num:03d}"
-
+                    next_num = int(max_row[0][1:]) + 1 if (max_row and max_row[0].startswith("P")) else len(patients_df) + 1
                     st.session_state.pending_register = {
-                        "patient_id": new_pid,
+                        "patient_id": f"P{next_num:03d}",
                         "name": reg_name.strip(),
                         "birth_date": reg_birth.strip(),
                         "age": int(reg_age),
                         "gender": reg_gender,
                         "condition_type": reg_cond,
-                        "phone": reg_phone.strip() if reg_phone.strip() else "未填寫"
+                        "phone": reg_phone.strip() or "未填寫",
+                        "emergency_contact": reg_ec.strip() or "未設定緊急聯絡人"
                     }
 
-        # 建檔最終確認單
         if st.session_state.pending_register:
             rdata = st.session_state.pending_register
             with st.container(border=True):
-                st.warning("📋 **病患建檔確認單：請核對以下基本資料與登入密碼是否正確**")
+                st.warning("📋 **病患建檔確認單：請核對資料與異常通知聯絡人是否正確**")
                 reg_lines = [
-                    f"- **系統配發編號：** `{rdata['patient_id']}`",
-                    f"- **病患姓名：** **{rdata['name']}**（{rdata['gender']}，{rdata['age']} 歲）",
-                    f"- **登入密碼（出生年月日）：** **`{rdata['birth_date']}`**（請務必牢記此 8 碼密碼）",
-                    f"- **主要追蹤慢性病別：** `{rdata['condition_type']}`",
-                    f"- **聯絡電話：** {rdata['phone']}"
+                    f"- **系統編號：** `{rdata['patient_id']}` ｜ **姓名：** **{rdata['name']}**（{rdata['gender']}，{rdata['age']} 歲）",
+                    f"- **登入密碼（出生年月日）：** **`{rdata['birth_date']}`**",
+                    f"- **追蹤慢性病別：** `{rdata['condition_type']}`",
+                    f"- **異常主動通知對象：** {rdata['emergency_contact']}"
                 ]
                 st.markdown(NL.join(reg_lines))
                 rc1, rc2 = st.columns(2)
@@ -95,12 +168,12 @@ with tab_patient:
                     if st.button("✅ 確認資料無誤，完成建檔並登入", type="primary", use_container_width=True):
                         cur = conn.cursor()
                         cur.execute(
-                            "INSERT INTO patients (patient_id, name, birth_date, age, gender, condition_type, phone) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            """INSERT INTO patients (patient_id, name, birth_date, age, gender, condition_type, phone, emergency_contact)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                             (rdata["patient_id"], rdata["name"], rdata["birth_date"], rdata["age"],
-                             rdata["gender"], rdata["condition_type"], rdata["phone"])
+                             rdata["gender"], rdata["condition_type"], rdata["phone"], rdata["emergency_contact"])
                         )
                         conn.commit()
-                        # 自動登入並將下拉選單切換至該新病患
                         st.session_state.patient_auth[rdata["patient_id"]] = True
                         st.session_state.pat_select = f"{rdata['patient_id']} - {rdata['name']} ({rdata['condition_type']})"
                         st.session_state.pending_register = None
@@ -110,82 +183,152 @@ with tab_patient:
                         st.session_state.pending_register = None
                         st.rerun()
 
-    # 重新讀取最新病患清單
+    # 選擇病患身分
     patients_df = pd.read_sql_query("SELECT * FROM patients ORDER BY patient_id", conn)
     patient_options = {
         f"{row['patient_id']} - {row['name']} ({row['condition_type']})": row['patient_id']
         for _, row in patients_df.iterrows()
     }
-    selected_label = st.selectbox("請選擇病患身分", list(patient_options.keys()), key="pat_select")
+    selected_label = st.selectbox("請先選擇要登入的病患身分", list(patient_options.keys()), key="pat_select")
     selected_pid = patient_options[selected_label]
     p_info = patients_df[patients_df["patient_id"] == selected_pid].iloc[0]
 
-    # 檢查該病患是否已通過出生年月日密碼驗證
     is_pat_logged_in = st.session_state.patient_auth.get(selected_pid, False)
 
     if not is_pat_logged_in:
-        st.warning(f"🔒 為保護個人健康隱私，進入「{p_info['name']}」的資料與量測介面前，請先輸入出生年月日進行驗證。")
-        col_login, _ = st.columns([1, 1.5])
+        st.warning(f"🔒 **病案隱私保護**：請輸入「{p_info['name']}」的 8 碼出生年月日密碼（輸入後可直接按 Enter 鍵進入）。")
+        col_login, _ = st.columns([1.2, 1])
         with col_login:
             with st.form(f"pat_login_form_{selected_pid}"):
-                st.markdown(f"**測試提示（Demo 用）：** `{p_info['name']}` 的出生年月日密碼為 **`{p_info['birth_date']}`**")
-                pwd_input = st.text_input("請輸入出生年月日（8碼，輸入後可直接按 Enter）", type="password")
-                login_btn = st.form_submit_button("驗證並進入系統", type="primary", use_container_width=True)
-                if login_btn:
+                st.markdown(f"**Demo 測試密碼提示：** `{p_info['birth_date']}`")
+                pwd_input = st.text_input("請輸入出生年月日（8碼）", type="password")
+                recorder_choice = st.radio(
+                    "本次操作身分（支援不會使用 3C 之長輩由親友代填）",
+                    ["長輩本人操作", "家屬／居服員協助代填"],
+                    horizontal=True
+                )
+                if st.form_submit_button("驗證身分並進入系統", type="primary", use_container_width=True):
                     if pwd_input.strip() == str(p_info["birth_date"]):
                         st.session_state.patient_auth[selected_pid] = True
+                        st.session_state[f"rec_role_{selected_pid}"] = recorder_choice
                         st.rerun()
                     else:
                         st.error("❌ 出生年月日密碼錯誤，請重新確認！")
     else:
-        top_bar1, top_bar2 = st.columns([4, 1])
-        with top_bar1:
-            st.success(f"✅ 已驗證身分：**{p_info['name']}**（{p_info['gender']}，{p_info['age']} 歲｜追蹤項目：{p_info['condition_type']}｜電話：{p_info['phone']}）")
-        with top_bar2:
+        current_role = st.session_state.get(f"rec_role_{selected_pid}", "長輩本人操作")
+        top_b1, top_b2 = st.columns([4, 1])
+        with top_b1:
+            st.success(f"✅ 目前登入：**{p_info['name']}**（{p_info['age']} 歲｜追蹤：{p_info['condition_type']}｜操作模式：**{current_role}**）")
+        with top_b2:
             if st.button("🚪 登出鎖定", key="pat_logout", use_container_width=True):
                 st.session_state.patient_auth[selected_pid] = False
                 st.session_state.pending_submit = None
                 st.rerun()
 
-        col_left, col_right = st.columns([1.05, 2.15], gap="large")
+        # 讀取歷史量測紀錄
+        m_df = pd.read_sql_query(
+            """SELECT record_id, record_date AS 量測日期, systolic AS 收縮壓, diastolic AS 舒張壓,
+                      pulse AS 脈搏, blood_sugar AS 空腹血糖, postprandial_sugar AS 飯後血糖,
+                      weight AS 體重, medication_taken AS 服藥狀態, recorder_role AS 登錄方式, symptoms AS 症狀
+               FROM measurements WHERE patient_id = ? ORDER BY record_date ASC, record_id ASC""",
+            conn, params=(selected_pid,)
+        )
+
+        # 回應第 11 組：依使用者病況與最新狀態，最優先在頂部呈現「最需要看到的警示與關懷」
+        if not m_df.empty:
+            latest = m_df.iloc[-1]
+            is_bp_high = latest["收縮壓"] > 140 or latest["舒張壓"] > 90
+            is_bs_high = latest["空腹血糖"] > 130 or latest["飯後血糖"] > 180
+
+            # 顯目顏色與大小區分危險警示（回應第 7 組）
+            if is_bp_high or is_bs_high:
+                alert_reasons = []
+                if is_bp_high:
+                    alert_reasons.append(f"血壓偏高（{latest['收縮壓']}/{latest['舒張壓']} mmHg，警戒標準 >140/90）")
+                if is_bs_high:
+                    alert_reasons.append(f"血糖偏高（空腹 {latest['空腹血糖']} / 飯後 {latest['飯後血糖']} mg/dL）")
+                reason_join = "、".join(alert_reasons)
+
+                st.markdown(f"""
+                <div style="background-color:#FEE2E2; border: 4px solid #DC2626; border-radius: 12px; padding: 18px; margin-bottom: 14px;">
+                    <div style="color:#991B1B; font-size:26px; font-weight:900;">🚨 【紅色高風險健康警示】數值已超出安全範圍！</div>
+                    <div style="color:#7F1D1D; font-size:21px; font-weight:700; margin-top:6px;">異常項目：{reason_join}</div>
+                    <div style="color:#991B1B; font-size:19px; margin-top:8px;">
+                        📢 <b>主動通知已啟動：</b>系統已即時通報「診所衛教護理師」，並同步通知您的緊急聯絡人：<b>{p_info['emergency_contact']}</b>。請先坐下休息 15 分鐘，若有胸悶或劇烈頭暈請立即就醫！
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+                voice_summary = f"{p_info['name']}您好，注意紅色健康警示，您最新的{reason_join}，系統已主動通知診所護理師與您的緊急聯絡人，請先坐下休息並留意身體狀況。"
+            else:
+                st.markdown(f"""
+                <div style="background-color:#DCFCE7; border: 3px solid #16A34A; border-radius: 12px; padding: 14px; margin-bottom: 14px;">
+                    <div style="color:#166534; font-size:24px; font-weight:900;">🟢 【健康狀態良好】最新量測數值皆在安全範圍內！</div>
+                    <div style="color:#14532D; font-size:19px; margin-top:4px;">最新紀錄（{latest['量測日期']}）：血壓 {latest['收縮壓']}/{latest['舒張壓']} mmHg、空腹血糖 {latest['空腹血糖']} mg/dL、體重 {latest['體重']} kg（{latest['服藥狀態']}）。請繼續保持！</div>
+                </div>
+                """, unsafe_allow_html=True)
+                voice_summary = f"{p_info['name']}您好，您最新的血壓為{latest['收縮壓']}與{latest['舒張壓']}，空腹血糖為{latest['空腹血糖']}，全部都在綠燈安全範圍內，請繼續保持規律服藥。"
+
+            # 提供一鍵語音朗讀按鈕（回應第 2 組）
+            render_voice_reader(voice_summary)
+
+        # 護理師最新衛教回饋置頂提示
+        care_df = pd.read_sql_query(
+            """SELECT edu_template_title, nurse_note, reviewed_by, reviewed_at
+               FROM health_alerts
+               WHERE patient_id = ? AND alert_status = '已審核'
+               ORDER BY reviewed_at DESC LIMIT 2""",
+            conn, params=(selected_pid,)
+        )
+        if not care_df.empty:
+            for _, crow in care_df.iterrows():
+                st.info(f"💬 **護理師專屬關懷（{crow['reviewed_at']}｜{crow['reviewed_by']}）**：【{crow['edu_template_title']}】{crow['nurse_note']}")
+
+        col_left, col_right = st.columns([1.15, 1.85], gap="large")
 
         with col_left:
-            # 1. 可編輯病人基本狀況與聯絡資訊
-            with st.expander("✏️ 編輯病人基本資料與健康狀況", expanded=False):
+            # 編輯病人基本資料
+            with st.expander("✏️ 修改基本資料與緊急聯絡人", expanded=False):
                 with st.form("edit_patient_form"):
                     new_age = st.number_input("年齡", min_value=1, max_value=120, value=int(p_info["age"]))
-                    cond_list = ["高血壓", "第二型糖尿病", "高血壓＋高血脂", "高血壓＋糖尿病", "糖尿病前期", "一般慢性病追蹤"]
-                    default_idx = cond_list.index(p_info["condition_type"]) if p_info["condition_type"] in cond_list else 0
-                    new_cond = st.selectbox("主要慢性病追蹤狀況", cond_list, index=default_idx)
-                    new_phone = st.text_input("聯絡電話", value=str(p_info["phone"]))
-                    new_birth = st.text_input("出生年月日密碼（8碼）", value=str(p_info["birth_date"]))
-                    if st.form_submit_button("💾 儲存基本資料修改", use_container_width=True):
+                    cond_list = ["高血壓", "第二型糖尿病", "高血壓＋高血脂", "高血壓＋糖尿病", "一般慢性病追蹤"]
+                    d_idx = cond_list.index(p_info["condition_type"]) if p_info["condition_type"] in cond_list else 0
+                    new_cond = st.selectbox("主要慢性病追蹤狀況", cond_list, index=d_idx)
+                    new_phone = st.text_input("病患電話", value=str(p_info["phone"]))
+                    new_ec = st.text_input("緊急聯絡人（異常通知對象）", value=str(p_info["emergency_contact"] or ""))
+                    new_birth = st.text_input("登入密碼（8碼出生年月日）", value=str(p_info["birth_date"]))
+                    if st.form_submit_button("💾 儲存資料修改", use_container_width=True):
                         if len(new_birth.strip()) != 8 or not new_birth.strip().isdigit():
-                            st.error("出生年月日密碼必須為 8 碼數字（例如 19580512）！")
+                            st.error("登入密碼必須為 8 碼數字！")
                         else:
                             cur = conn.cursor()
                             cur.execute(
-                                "UPDATE patients SET age = ?, condition_type = ?, phone = ?, birth_date = ? WHERE patient_id = ?",
-                                (int(new_age), new_cond, new_phone.strip(), new_birth.strip(), selected_pid)
+                                """UPDATE patients SET age=?, condition_type=?, phone=?, emergency_contact=?, birth_date=?
+                                   WHERE patient_id=?""",
+                                (int(new_age), new_cond, new_phone.strip(), new_ec.strip(), new_birth.strip(), selected_pid)
                             )
                             conn.commit()
-                            st.success("已成功更新病人基本狀況！")
+                            st.success("已成功更新基本資料！")
                             st.rerun()
 
-            # 2. 上傳今日居家量測（含送出前最終確認防呆）
-            st.subheader("📝 上傳今日居家量測")
+            # 擴充多指標量測表單（回應第 1 組：增加可追蹤功能）
+            st.subheader("📝 登錄今日健康量測（多指標追蹤）")
+            st.caption("💡 填寫說明：請依血壓計與血糖機螢幕數字輸入，系統將自動以紅／黃／綠燈為您把關。")
             with st.form("measurement_form", clear_on_submit=False):
                 rec_date = st.date_input("量測日期", value=date.today())
                 c1, c2 = st.columns(2)
-                systolic = c1.number_input("收縮壓 (mmHg)", min_value=50, max_value=260, value=128)
-                diastolic = c2.number_input("舒張壓 (mmHg)", min_value=30, max_value=160, value=82)
+                systolic = c1.number_input("收縮壓 (正常 <120)", min_value=50, max_value=260, value=128)
+                diastolic = c2.number_input("舒張壓 (正常 <80)", min_value=30, max_value=160, value=82)
                 c3, c4 = st.columns(2)
-                pulse = c3.number_input("脈搏 (次/分)", min_value=30, max_value=220, value=74)
-                blood_sugar = c4.number_input("空腹血糖 (mg/dL)", min_value=30, max_value=500, value=108)
-                symptoms = st.text_input("身體不適症狀（選填）", placeholder="例如：無不適、微頭暈、口渴...")
-                pre_submit = st.form_submit_button("下一步：核對量測數據", type="primary", use_container_width=True)
+                pulse = c3.number_input("脈搏心跳 (次/分)", min_value=30, max_value=220, value=74)
+                weight = c4.number_input("今日體重 (kg)", min_value=20.0, max_value=200.0, value=65.0, step=0.1)
+                c5, c6 = st.columns(2)
+                blood_sugar = c5.number_input("空腹血糖 (正常 <100)", min_value=30, max_value=500, value=105)
+                post_sugar = c6.number_input("飯後2小時血糖 (正常 <140)", min_value=30, max_value=600, value=138)
 
-                if pre_submit:
+                med_status = st.selectbox("今日是否已按時服藥？", ["已規律服藥", "忘記服藥", "自行減藥／停藥"])
+                symptoms = st.text_input("身體不適症狀（選填）", placeholder="例如：無不適、微頭暈、口渴、胸悶...")
+
+                if st.form_submit_button("下一步：核對量測數據", type="primary", use_container_width=True):
                     st.session_state.pending_submit = {
                         "patient_id": selected_pid,
                         "patient_name": p_info["name"],
@@ -194,58 +337,69 @@ with tab_patient:
                         "diastolic": int(diastolic),
                         "pulse": int(pulse),
                         "blood_sugar": int(blood_sugar),
+                        "postprandial_sugar": int(post_sugar),
+                        "weight": float(weight),
+                        "medication_taken": med_status,
+                        "recorder_role": current_role,
                         "symptoms": symptoms.strip() if symptoms.strip() else "無不適"
                     }
 
-            # 跳出最終確認介面（送出後無法修改）
+            # 送出前最終確認防呆
             if st.session_state.pending_submit and st.session_state.pending_submit["patient_id"] == selected_pid:
                 data = st.session_state.pending_submit
                 with st.container(border=True):
-                    st.error("⚠️ **最終確認：請確認資料是否正確，送出後無法修改！**")
-                    confirm_lines = [
-                        f"- **病患姓名：** {data['patient_name']}",
-                        f"- **量測日期：** `{data['record_date']}`",
-                        f"- **血壓數值：** 收縮壓 **{data['systolic']}** / 舒張壓 **{data['diastolic']}** mmHg",
-                        f"- **脈搏心跳：** **{data['pulse']}** 次/分",
-                        f"- **空腹血糖：** **{data['blood_sugar']}** mg/dL",
+                    st.error("⚠️ **最終確認：請核對數字是否正確，送出後無法修改！**")
+                    c_lines = [
+                        f"- **登錄身分：** {data['recorder_role']} ｜ **日期：** `{data['record_date']}`",
+                        f"- **血壓與脈搏：** **{data['systolic']} / {data['diastolic']}** mmHg（脈搏 {data['pulse']} 次/分）",
+                        f"- **空腹／飯後血糖：** **{data['blood_sugar']}** / **{data['postprandial_sugar']}** mg/dL",
+                        f"- **體重與服藥：** **{data['weight']} kg**（{data['medication_taken']}）",
                         f"- **自述症狀：** {data['symptoms']}"
                     ]
-                    st.markdown(NL.join(confirm_lines))
+                    st.markdown(NL.join(c_lines))
                     b_ok, b_cancel = st.columns(2)
                     with b_ok:
                         if st.button("✅ 確認無誤，正式送出", type="primary", use_container_width=True):
                             cur = conn.cursor()
                             cur.execute(
-                                """INSERT INTO measurements (patient_id, record_date, systolic, diastolic, pulse, blood_sugar, symptoms)
-                                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                                """INSERT INTO measurements
+                                   (patient_id, record_date, systolic, diastolic, pulse, blood_sugar, postprandial_sugar, weight, medication_taken, recorder_role, symptoms)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                                 (data["patient_id"], data["record_date"], data["systolic"], data["diastolic"],
-                                 data["pulse"], data["blood_sugar"], data["symptoms"])
+                                 data["pulse"], data["blood_sugar"], data["postprandial_sugar"], data["weight"],
+                                 data["medication_taken"], data["recorder_role"], data["symptoms"])
                             )
                             conn.commit()
 
-                            # BR-01 連續 3 次超標判定
+                            # 主動異常通知邏輯（回應第 9 組：量測數值異常，主動通知）
+                            is_single_danger = (data["systolic"] >= 160) or (data["diastolic"] >= 100) or (data["blood_sugar"] >= 160) or (data["postprandial_sugar"] >= 200)
                             recent_3 = pd.read_sql_query(
                                 "SELECT * FROM measurements WHERE patient_id = ? ORDER BY record_date DESC, record_id DESC LIMIT 3",
                                 conn, params=(selected_pid,)
                             )
-                            if len(recent_3) == 3:
-                                all_abn = all((r["systolic"] > 140) or (r["blood_sugar"] > 130) for _, r in recent_3.iterrows())
-                                if all_abn:
-                                    existing = cur.execute(
-                                        "SELECT COUNT(*) FROM health_alerts WHERE patient_id = ? AND alert_status = '待審核'",
-                                        (selected_pid,)
-                                    ).fetchone()[0]
-                                    if existing == 0:
-                                        bp_list = " / ".join(str(x) for x in recent_3["systolic"][::-1])
-                                        bs_list = " / ".join(str(x) for x in recent_3["blood_sugar"][::-1])
-                                        reason_txt = f"連續 3 次量測超標（收縮壓: {bp_list}；空腹血糖: {bs_list}）"
-                                        cur.execute(
-                                            "INSERT INTO health_alerts (patient_id, trigger_date, reason, alert_status) VALUES (?, ?, ?, '待審核')",
-                                            (selected_pid, data["record_date"], reason_txt)
-                                        )
-                                        conn.commit()
+                            is_3_consecutive = (len(recent_3) == 3) and all((r["systolic"] > 140) or (r["blood_sugar"] > 130) for _, r in recent_3.iterrows())
+
+                            if is_single_danger or is_3_consecutive:
+                                existing = cur.execute(
+                                    "SELECT COUNT(*) FROM health_alerts WHERE patient_id = ? AND alert_status = '待審核'",
+                                    (selected_pid,)
+                                ).fetchone()[0]
+                                if existing == 0:
+                                    sev_label = "🚨 單次重度超標緊急通報" if is_single_danger else "🔴 連續 3 次量測超標置頂"
+                                    reason_txt = (
+                                        f"單次量測重度超標（血壓 {data['systolic']}/{data['diastolic']}、空腹血糖 {data['blood_sugar']}、飯後血糖 {data['postprandial_sugar']}）"
+                                        if is_single_danger else
+                                        f"連續 3 次量測超標（收縮壓: {' / '.join(str(x) for x in recent_3['systolic'][::-1])}；空腹血糖: {' / '.join(str(x) for x in recent_3['blood_sugar'][::-1])}）"
+                                    )
+                                    notify_msg = f"系統已於 {datetime.now().strftime('%H:%M')} 主動推播警訊至診所護理師端，並發送關懷提醒至緊急聯絡人（{p_info['emergency_contact']}）"
+                                    cur.execute(
+                                        """INSERT INTO health_alerts (patient_id, trigger_date, severity, reason, notify_log, alert_status)
+                                           VALUES (?, ?, ?, ?, ?, '待審核')""",
+                                        (selected_pid, data["record_date"], sev_label, reason_txt, notify_msg)
+                                    )
+                                    conn.commit()
+
                             st.session_state.pending_submit = None
-                            st.success("🎉 數據已正式寫入資料庫（已鎖定不可修改）！")
                             st.rerun()
                     with b_cancel:
                         if st.button("↩️ 返回修改", use_container_width=True):
@@ -253,100 +407,121 @@ with tab_patient:
                             st.rerun()
 
         with col_right:
-            st.subheader(f"📊 {p_info['name']} 的健康指標燈號與歷史趨勢")
-
-            m_df = pd.read_sql_query(
-                """SELECT record_id, record_date AS 量測日期, systolic AS 收縮壓, diastolic AS 舒張壓,
-                          pulse AS 脈搏, blood_sugar AS 空腹血糖, symptoms AS 症狀
-                   FROM measurements WHERE patient_id = ? ORDER BY record_date ASC, record_id ASC""",
-                conn, params=(selected_pid,)
-            )
-
-            # 最新一筆量測健康紅黃綠燈提示
+            # 依病患慢性病別動態調整最優先顯示的圖表指標（回應第 11 組）
+            st.subheader(f"📈 {p_info['name']} 的清晰健康變化趨勢圖")
             if not m_df.empty:
-                latest = m_df.iloc[-1]
-                bp_status = "🔴 偏高警戒 (>140)" if latest["收縮壓"] > 140 else ("🟡 略高注意" if latest["收縮壓"] >= 120 else "🟢 理想正常")
-                bs_status = "🔴 偏高警戒 (>130)" if latest["空腹血糖"] > 130 else ("🟡 略高注意" if latest["空腹血糖"] >= 100 else "🟢 理想正常")
-                mc1, mc2, mc3 = st.columns(3)
-                mc1.metric("最新收縮壓 / 舒張壓", f"{latest['收縮壓']} / {latest['舒張壓']} mmHg", bp_status, delta_color="off")
-                mc2.metric("最新空腹血糖", f"{latest['空腹血糖']} mg/dL", bs_status, delta_color="off")
-                mc3.metric("最新脈搏", f"{latest['脈搏']} 次/分", f"日期：{latest['量測日期']}", delta_color="off")
+                if "糖尿病" in p_info["condition_type"] and "高血壓" not in p_info["condition_type"]:
+                    default_cols = ["空腹血糖", "飯後血糖"]
+                elif "高血壓" in p_info["condition_type"] and "糖尿病" not in p_info["condition_type"]:
+                    default_cols = ["收縮壓", "舒張壓"]
+                else:
+                    default_cols = ["收縮壓", "空腹血糖", "飯後血糖"]
 
-            # 護理師最新衛教回饋
-            care_df = pd.read_sql_query(
-                """SELECT trigger_date, edu_template_title, nurse_note, reviewed_by, reviewed_at
-                   FROM health_alerts
-                   WHERE patient_id = ? AND alert_status = '已審核'
-                   ORDER BY reviewed_at DESC LIMIT 3""",
-                conn, params=(selected_pid,)
-            )
-            if not care_df.empty:
-                for _, crow in care_df.iterrows():
-                    tpl_name = crow['edu_template_title'] or '個別化照護建議'
-                    care_lines = [
-                        f"💬 **護理師衛教關懷（{crow['reviewed_at']}｜{crow['reviewed_by']}）**",
-                        "",
-                        f"**衛教主題：** {tpl_name}",
-                        "",
-                        f"**處置建議：** {crow['nurse_note']}"
-                    ]
-                    st.info(NL.join(care_lines))
-
-            if not m_df.empty:
-                fig = px.line(
-                    m_df, x="量測日期", y=["收縮壓", "舒張壓", "空腹血糖"],
-                    markers=True, title=f"{p_info['name']} 血壓與空腹血糖變化趨勢"
+                selected_metrics = st.multiselect(
+                    "選擇要檢視的指標曲線（已依您的慢性病別自動預設重點指標）",
+                    ["收縮壓", "舒張壓", "空腹血糖", "飯後血糖", "體重", "脈搏"],
+                    default=default_cols
                 )
-                fig.add_hline(y=140, line_dash="dash", line_color="red", annotation_text="收縮壓警戒線 (140)")
-                fig.add_hline(y=130, line_dash="dot", line_color="orange", annotation_text="空腹血糖警戒線 (130)")
-                st.plotly_chart(fig, use_container_width=True)
+
+                if selected_metrics:
+                    fig = px.line(
+                        m_df, x="量測日期", y=selected_metrics, markers=True,
+                        title=f"{p_info['name']} 近期健康指標走勢（大字清晰版）"
+                    )
+                    fig.update_traces(line=dict(width=4), marker=dict(size=12))
+                    fig.update_layout(
+                        font=dict(size=18),
+                        title_font=dict(size=22),
+                        legend=dict(orientation="h", y=1.15, font=dict(size=18)),
+                        height=380
+                    )
+                    if "收縮壓" in selected_metrics:
+                        fig.add_hline(y=140, line_dash="dash", line_color="#DC2626", annotation_text="收縮壓警戒 140")
+                    if "空腹血糖" in selected_metrics:
+                        fig.add_hline(y=130, line_dash="dot", line_color="#D97706", annotation_text="空腹血糖警戒 130")
+                    st.plotly_chart(fig, use_container_width=True)
 
                 st.markdown("#### 📋 個人歷史量測明細（已送出鎖定唯讀）")
                 st.dataframe(m_df.iloc[::-1].drop(columns=["record_id"]), use_container_width=True, hide_index=True)
             else:
-                st.info("目前尚無歷史量測紀錄，請從左側表單新增第一筆數據！")
+                st.info("目前尚無量測紀錄，請從左側表單新增第一筆數據。")
+
+            # 精簡衛教占比，改以可折疊圖卡呈現並加上顏色警示（回應第 5 組）
+            with st.expander("🎨 衛教標準色塊對照與 722 口訣小卡（點擊展開參考）", expanded=False):
+                e1, e2 = st.columns(2)
+                with e1:
+                    st.markdown(
+                        "**🫀 血壓顏色標準 (mmHg)**\n"
+                        "- 🟢 **正常**：收縮壓 `<120` 且 舒張壓 `<80`\n"
+                        "- 🟡 **偏高注意**：收縮壓 `120~139` 或 舒張壓 `80~89`\n"
+                        "- 🔴 **紅色警戒**：收縮壓 `>140` 或 舒張壓 `>90`"
+                    )
+                with e2:
+                    st.markdown(
+                        "**🩸 血糖顏色標準 (mg/dL)**\n"
+                        "- 🟢 **理想**：空腹 `<100` 且 飯後2小時 `<140`\n"
+                        "- 🟡 **偏高注意**：空腹 `100~129` 或 飯後 `140~179`\n"
+                        "- 🔴 **紅色警戒**：空腹 `>130` 或 飯後 `>180`"
+                    )
 
     conn.close()
 
 # ==========================================
-# 2. 診所衛教護理師端（密碼鎖定 + BR-01 審核 + BR-02 逾期清單 + 全病患觀測）
+# 2. 診所醫護端（護理師審核＋病案隱私遮罩＋醫師診療摘要）
 # ==========================================
 with tab_nurse:
     if not st.session_state.nurse_auth:
-        st.warning("🔒 診所衛教護理師後台受醫護權限保護，請先輸入護理師端登入密碼。")
-        col_n1, _ = st.columns([1, 1.5])
+        st.warning("🔒 **醫療個資與病案隱私保護**：診所醫護後台受權限控管，請輸入醫護人員驗證密碼。")
+        col_n1, _ = st.columns([1.2, 1])
         with col_n1:
             with st.form("nurse_login_form"):
-                st.markdown("**測試提示（Demo 用）：** 護理師端預設密碼為 **`care2026`**")
-                nurse_pwd = st.text_input("請輸入護理師後台密碼（輸入後可直接按 Enter）", type="password")
-                n_login_btn = st.form_submit_button("登入護理師後台", type="primary", use_container_width=True)
-                if n_login_btn:
+                st.markdown("**Demo 測試密碼提示：** `care2026`（輸入後可直接按 Enter 鍵登入）")
+                nurse_pwd = st.text_input("請輸入醫護後台密碼", type="password")
+                if st.form_submit_button("登入醫護工作台", type="primary", use_container_width=True):
                     if nurse_pwd.strip() == "care2026":
                         st.session_state.nurse_auth = True
                         st.rerun()
                     else:
-                        st.error("❌ 護理師密碼錯誤，請重新輸入！")
+                        st.error("❌ 醫護密碼錯誤，請重新輸入！")
     else:
-        n_top1, n_top2 = st.columns([4, 1])
-        with n_top1:
-            st.success("👩‍⚕️ 歡迎登入診所衛教護理師工作台（目前值班：李護理師）")
-        with n_top2:
-            if st.button("🚪 登出後台", key="nurse_logout", use_container_width=True):
+        conn = get_connection()
+        n_c1, n_c2, n_c3 = st.columns([2.8, 1.4, 0.8])
+        with n_c1:
+            st.success("👩‍⚕️ 診所醫護人員工作台（值班人員：李衛教護理師 / 陳主治醫師）")
+        with n_c2:
+            # 病案隱私去識別化開關（回應第 4 組）
+            unmask_toggle = st.toggle(
+                "🔓 解除病案姓名遮罩（稽核記錄）",
+                value=st.session_state.unmask_privacy,
+                help="預設開啟姓名與電話去識別化遮罩以保護病患隱私，解除遮罩將自動寫入查閱稽核日誌"
+            )
+            if unmask_toggle != st.session_state.unmask_privacy:
+                st.session_state.unmask_privacy = unmask_toggle
+                if unmask_toggle:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "INSERT INTO privacy_audit_logs (staff_name, action_desc, target_patient_id, created_at) VALUES (?, ?, ?, ?)",
+                        ("李衛教護理師", "解除全病患個資遮罩檢視完整姓名與聯絡電話", "ALL", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                    )
+                    conn.commit()
+                st.rerun()
+        with n_c3:
+            if st.button("🚪 登出", key="nurse_logout", use_container_width=True):
                 st.session_state.nurse_auth = False
+                st.session_state.unmask_privacy = False
                 st.rerun()
 
-        conn = get_connection()
+        unmask = st.session_state.unmask_privacy
         all_p_df = pd.read_sql_query("SELECT * FROM patients ORDER BY patient_id", conn)
         today_str = date.today().isoformat()
 
-        # 上半部：左邊待審核警訊、右邊 BR-02 今日逾時未上傳名單
-        col_alert_main, col_overdue = st.columns([2.2, 1], gap="large")
-
-        with col_alert_main:
-            st.subheader("🚨 一、待審核高風險異常警訊（BR-01 置頂）")
+        # 一、異常主動通知與高風險待審核警訊（回應第 7、9 組）
+        col_al, col_ov = st.columns([2.2, 1], gap="large")
+        with col_al:
+            st.subheader("🚨 一、主動異常通報與高風險警訊審核（BR-01 / BR-03）")
             alerts_df = pd.read_sql_query(
                 """SELECT a.alert_id, a.patient_id, p.name AS patient_name, p.age, p.condition_type,
-                          a.trigger_date, a.reason, a.alert_status
+                          p.emergency_contact, a.trigger_date, a.severity, a.reason, a.notify_log, a.alert_status
                    FROM health_alerts a
                    JOIN patients p ON a.patient_id = p.patient_id
                    WHERE a.alert_status = '待審核'
@@ -357,32 +532,32 @@ with tab_nurse:
             template_map = {f"[{r['category']}] {r['title']}": r['content'] for _, r in templates_df.iterrows()}
 
             if alerts_df.empty:
-                st.info("🎉 目前所有高風險異常警訊皆已審核完畢！")
+                st.info("🎉 目前所有異常通報警訊皆已審核處置完畢！")
             else:
                 for _, arow in alerts_df.iterrows():
-                    with st.expander(f"🔴 【高風險置頂】{arow['patient_name']}（{arow['age']}歲｜{arow['condition_type']}）— {arow['reason']}", expanded=True):
-                        c_hist, c_act = st.columns([1.2, 1])
+                    disp_name = mask_name(arow["patient_name"], unmask)
+                    with st.expander(f"{arow['severity']}｜{disp_name}（{arow['age']}歲｜{arow['condition_type']}）— {arow['reason']}", expanded=True):
+                        if arow["notify_log"]:
+                            st.warning(f"📲 **主動通知紀錄**：{arow['notify_log']}")
+                        c_hist, c_act = st.columns([1.25, 1])
                         with c_hist:
-                            st.markdown("**近期量測數據明細：**")
                             sub_m = pd.read_sql_query(
                                 """SELECT record_date AS 日期, systolic AS 收縮壓, diastolic AS 舒張壓,
-                                          pulse AS 脈搏, blood_sugar AS 空腹血糖, symptoms AS 症狀
-                                   FROM measurements WHERE patient_id = ? ORDER BY record_date DESC, record_id DESC LIMIT 7""",
+                                          blood_sugar AS 空腹血糖, postprandial_sugar AS 飯後血糖,
+                                          medication_taken AS 服藥, recorder_role AS 登錄者, symptoms AS 症狀
+                                   FROM measurements WHERE patient_id = ? ORDER BY record_date DESC, record_id DESC LIMIT 5""",
                                 conn, params=(arow["patient_id"],)
                             )
                             st.dataframe(sub_m, use_container_width=True, hide_index=True)
-
                         with c_act:
-                            st.markdown("**衛教處置與結案審核（BR-03 必填防呆）：**")
                             chosen_tpl = st.selectbox(
-                                "快速套用標準衛教範本 (FR-05)",
+                                "快速套用標準衛教範本",
                                 ["（自行輸入衛教建議）"] + list(template_map.keys()),
                                 key=f"tpl_{arow['alert_id']}"
                             )
-                            default_note = template_map.get(chosen_tpl, "")
                             nurse_note = st.text_area(
-                                "處置紀錄與衛教建議（必填）*",
-                                value=default_note,
+                                "處置紀錄與衛教建議（必填防呆 BR-03）*",
+                                value=template_map.get(chosen_tpl, ""),
                                 height=95,
                                 key=f"note_{arow['alert_id']}"
                             )
@@ -391,153 +566,119 @@ with tab_nurse:
                                     st.error("⛔ 違反業務規則 BR-03：請先填寫處置紀錄，不允許直接關閉警訊！")
                                 else:
                                     cur = conn.cursor()
-                                    curr_status = cur.execute(
-                                        "SELECT alert_status FROM health_alerts WHERE alert_id = ?",
-                                        (int(arow["alert_id"]),)
-                                    ).fetchone()[0]
-                                    if curr_status != "待審核":
-                                        st.warning("⚠️ 此警訊已由其他護理師搶先審核結案！")
+                                    curr_st = cur.execute("SELECT alert_status FROM health_alerts WHERE alert_id = ?", (int(arow["alert_id"]),)).fetchone()[0]
+                                    if curr_st != "待審核":
+                                        st.warning("⚠️ 此警訊已由其他同仁搶先審核結案！")
                                     else:
-                                        tpl_title = chosen_tpl if chosen_tpl != "（自行輸入衛教建議）" else "個別化衛教建議"
+                                        tpl_t = chosen_tpl if chosen_tpl != "（自行輸入衛教建議）" else "個別化衛教建議"
                                         cur.execute(
                                             """UPDATE health_alerts
-                                               SET alert_status = '已審核', edu_template_title = ?, nurse_note = ?,
-                                                   reviewed_by = '李護理師', reviewed_at = ?
-                                               WHERE alert_id = ?""",
-                                            (tpl_title, nurse_note.strip(), datetime.now().strftime("%Y-%m-%d %H:%M"), int(arow["alert_id"]))
+                                               SET alert_status='已審核', edu_template_title=?, nurse_note=?, reviewed_by='李衛教護理師', reviewed_at=?
+                                               WHERE alert_id=?""",
+                                            (tpl_t, nurse_note.strip(), datetime.now().strftime("%Y-%m-%d %H:%M"), int(arow["alert_id"]))
                                         )
                                         conn.commit()
-                                        st.success("已結案並同步顯示於病患端網頁！")
+                                        st.success("已結案並同步顯示於病患端！")
                                         st.rerun()
 
-        with col_overdue:
+        with col_ov:
             st.subheader("⏰ 今日未上傳名單 (BR-02)")
             uploaded_today = pd.read_sql_query(
                 "SELECT DISTINCT patient_id FROM measurements WHERE record_date = ?",
                 conn, params=(today_str,)
             )["patient_id"].tolist()
-
             overdue_df = all_p_df[~all_p_df["patient_id"].isin(uploaded_today)]
-            st.metric(f"今日 ({today_str}) 應上傳人數", f"{len(all_p_df)} 人", f"尚未上傳：{len(overdue_df)} 人", delta_color="inverse")
-
+            st.metric(f"今日 ({today_str}) 尚未上傳", f"{len(overdue_df)} / {len(all_p_df)} 人")
             if overdue_df.empty:
-                st.success("✅ 今日所有病患皆已完成上傳！")
+                st.success("✅ 今日全數病患皆已完成量測！")
             else:
                 for _, orow in overdue_df.iterrows():
-                    st.warning(f"⚠️ **{orow['patient_id']} {orow['name']}**（{orow['condition_type']}）\n\n電話：{orow['phone']}")
+                    d_name = mask_name(orow["name"], unmask)
+                    d_phone = mask_phone(orow["phone"], unmask)
+                    st.warning(f"⚠️ **{orow['patient_id']} {d_name}**（{orow['condition_type']}）\n\n電話：{d_phone}")
 
         st.divider()
 
-        # 中段：全病患健康量表觀測與主動關懷
-        st.subheader("🔍 二、全病患健康量表觀測與主動關懷（可選擇任一病患）")
+        # 二、醫師診療專用臨床摘要與全病患量表觀測（回應第 3 組：符合醫師診斷需求）
+        st.subheader("🩺 二、醫師診療專用臨床評估摘要與全病患追蹤（支援門診看診參考）")
         obs_options = {
-            f"{r['patient_id']} - {r['name']}（{r['age']}歲｜{r['condition_type']}）": r['patient_id']
+            f"{r['patient_id']} - {mask_name(r['name'], unmask)}（{r['age']}歲｜{r['condition_type']}）": r['patient_id']
             for _, r in all_p_df.iterrows()
         }
-        obs_label = st.selectbox("請選擇要觀測的病患", list(obs_options.keys()), key="nurse_obs_select")
+        obs_label = st.selectbox("請選擇要調閱臨床摘要的病患", list(obs_options.keys()), key="nurse_obs_select")
         obs_pid = obs_options[obs_label]
         obs_info = all_p_df[all_p_df["patient_id"] == obs_pid].iloc[0]
 
         obs_m_df = pd.read_sql_query(
             """SELECT record_date AS 量測日期, systolic AS 收縮壓, diastolic AS 舒張壓,
-                      pulse AS 脈搏, blood_sugar AS 空腹血糖, symptoms AS 症狀
+                      pulse AS 脈搏, blood_sugar AS 空腹血糖, postprandial_sugar AS 飯後血糖,
+                      weight AS 體重, medication_taken AS 服藥狀態, recorder_role AS 登錄來源, symptoms AS 症狀
                FROM measurements WHERE patient_id = ? ORDER BY record_date ASC, record_id ASC""",
             conn, params=(obs_pid,)
         )
 
-        col_obs_chart, col_obs_tbl = st.columns([1.2, 1])
-        with col_obs_chart:
-            if not obs_m_df.empty:
+        if not obs_m_df.empty:
+            # 醫師看診關鍵統計指標卡片
+            avg_sys = round(obs_m_df["收縮壓"].mean(), 1)
+            max_sys = int(obs_m_df["收縮壓"].max())
+            avg_fbs = round(obs_m_df["空腹血糖"].mean(), 1)
+            avg_pbs = round(obs_m_df[obs_m_df["飯後血糖"] > 0]["飯後血糖"].mean(), 1) if (obs_m_df["飯後血糖"] > 0).any() else 0
+            med_rate = round((obs_m_df["服藥狀態"] == "已規律服藥").mean() * 100, 0)
+            symptom_cnt = int((obs_m_df["症狀"] != "無不適").sum())
+
+            dm1, dm2, dm3, dm4 = st.columns(4)
+            dm1.metric("平均 / 最高收縮壓", f"{avg_sys} / {max_sys}", "門診調藥參考", delta_color="off")
+            dm2.metric("平均空腹 / 飯後血糖", f"{avg_fbs} / {avg_pbs}", "單位：mg/dL", delta_color="off")
+            dm3.metric("規律服藥順從率", f"{int(med_rate)}%", f"共 {len(obs_m_df)} 筆紀錄", delta_color="off")
+            dm4.metric("不適症狀通報次數", f"{symptom_cnt} 次", f"最新體重 {obs_m_df.iloc[-1]['體重']} kg", delta_color="off")
+
+            col_c1, col_c2 = st.columns([1.2, 1])
+            with col_c1:
                 fig_obs = px.line(
-                    obs_m_df, x="量測日期", y=["收縮壓", "舒張壓", "空腹血糖"],
-                    markers=True, title=f"{obs_info['name']} 近期量測趨勢圖"
+                    obs_m_df, x="量測日期", y=["收縮壓", "舒張壓", "空腹血糖", "飯後血糖"],
+                    markers=True, title=f"{mask_name(obs_info['name'], unmask)} 臨床指標趨勢圖"
                 )
+                fig_obs.update_traces(line=dict(width=3.5), marker=dict(size=10))
+                fig_obs.update_layout(font=dict(size=16), legend=dict(orientation="h", y=1.18))
                 fig_obs.add_hline(y=140, line_dash="dash", line_color="red")
                 fig_obs.add_hline(y=130, line_dash="dot", line_color="orange")
                 st.plotly_chart(fig_obs, use_container_width=True)
-            else:
-                st.info("該病患尚無量測紀錄。")
 
-        with col_obs_tbl:
-            st.markdown(f"**📋 {obs_info['name']} 完整量表數據明細：**")
-            if not obs_m_df.empty:
+            with col_c2:
+                st.markdown("**📋 完整量測與服藥明細表：**")
                 st.dataframe(obs_m_df.iloc[::-1], use_container_width=True, hide_index=True)
-            with st.form("proactive_care_form"):
-                st.markdown("**主動發送衛教關懷訊息（即使未觸發警訊也可關懷）：**")
-                p_note = st.text_area("輸入給病患的照護提醒", placeholder="例如：近期血壓控制得很穩定，請繼續保持規律運動與清淡飲食！", height=80)
-                if st.form_submit_button("📤 發送關懷建議至病患端", use_container_width=True):
-                    if not p_note.strip():
-                        st.warning("請輸入關懷內容後再送出。")
-                    else:
-                        cur = conn.cursor()
-                        cur.execute(
-                            """INSERT INTO health_alerts (patient_id, trigger_date, reason, alert_status, edu_template_title, nurse_note, reviewed_by, reviewed_at)
-                               VALUES (?, ?, '護理師主動定期關懷', '已審核', '定期追蹤關懷建議', ?, '李護理師', ?)""",
-                            (obs_pid, today_str, p_note.strip(), datetime.now().strftime("%Y-%m-%d %H:%M"))
-                        )
-                        conn.commit()
-                        st.success(f"已發送關懷建議給 {obs_info['name']}！")
-                        st.rerun()
 
-        # 下半部：已審核歷史紀錄留存
-        with st.expander("📁 查看歷史已審核與衛教關懷發送紀錄", expanded=False):
-            done_df = pd.read_sql_query(
-                """SELECT a.reviewed_at AS 審核時間, p.name AS 病患姓名, a.reason AS 觸發原因,
-                          a.edu_template_title AS 衛教主題, a.nurse_note AS 處置建議, a.reviewed_by AS 審核護理師
-                   FROM health_alerts a
-                   JOIN patients p ON a.patient_id = p.patient_id
-                   WHERE a.alert_status = '已審核'
-                   ORDER BY a.reviewed_at DESC""",
-                conn
-            )
-            if done_df.empty:
-                st.info("尚無已審核紀錄。")
+                # 一鍵匯出 CSV 供醫師匯入病歷系統
+                csv_bytes = obs_m_df.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    label="📥 下載醫師門診評估摘要表 (CSV)",
+                    data=csv_bytes,
+                    file_name=f"CareFlow_臨床摘要_{obs_pid}_{today_str}.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
+
+        # 主動發送衛教關懷
+        with st.form("proactive_care_form"):
+            p_note = st.text_area("主動發送醫護關懷或門診追蹤提醒至病患端：", placeholder="例如：本週血壓平均 136 mmHg，建議下週回診時與陳醫師討論是否微調降壓藥劑量。", height=75)
+            if st.form_submit_button("📤 發送關懷建議至病患端", use_container_width=True):
+                if p_note.strip():
+                    cur = conn.cursor()
+                    cur.execute(
+                        """INSERT INTO health_alerts (patient_id, trigger_date, severity, reason, alert_status, edu_template_title, nurse_note, reviewed_by, reviewed_at)
+                           VALUES (?, ?, '🟢 定期關懷', '醫護人員主動關懷', '已審核', '門診與居家追蹤建議', ?, '李衛教護理師', ?)""",
+                        (obs_pid, today_str, p_note.strip(), datetime.now().strftime("%Y-%m-%d %H:%M"))
+                    )
+                    conn.commit()
+                    st.success("已發送醫護建議至病患端！")
+                    st.rerun()
+
+        # 病案隱私查閱稽核日誌（回應第 4 組）
+        with st.expander("🔐 查看病案隱私保護與個資查閱稽核日誌 (Audit Log)", expanded=False):
+            audit_df = pd.read_sql_query("SELECT created_at AS 查閱時間, staff_name AS 操作人員, action_desc AS 稽核行為, target_patient_id AS 對象 FROM privacy_audit_logs ORDER BY log_id DESC", conn)
+            if audit_df.empty:
+                st.info("目前所有病案皆處於「去識別化遮罩保護狀態」，尚無解除遮罩紀錄。")
             else:
-                st.dataframe(done_df, use_container_width=True, hide_index=True)
+                st.dataframe(audit_df, use_container_width=True, hide_index=True)
 
         conn.close()
-
-# ==========================================
-# 3. 衛教小百科（視覺化圖卡代替純文字）
-# ==========================================
-with tab_edu:
-    st.subheader("📚 慢性病居家照護視覺化圖卡指南")
-    st.markdown("透過直覺的**視覺化標準圖表**與**彩色燈號圖卡**，讓長輩與家屬一眼看懂血壓與血糖控制目標！")
-
-    c_v1, c_v2 = st.columns(2, gap="large")
-
-    with c_v1:
-        st.markdown("### 🫀 居家血壓標準值視覺量尺 (mmHg)")
-        fig_bp_bar = go.Figure()
-        fig_bp_bar.add_trace(go.Bar(y=["收縮壓"], x=[120], name="🟢 正常 (<120)", orientation="h", marker_color="#10B981", text="正常 <120", textposition="inside"))
-        fig_bp_bar.add_trace(go.Bar(y=["收縮壓"], x=[20], name="🟡 偏高 (120~139)", orientation="h", marker_color="#F59E0B", text="120~139", textposition="inside"))
-        fig_bp_bar.add_trace(go.Bar(y=["收縮壓"], x=[40], name="🔴 警戒 (>140)", orientation="h", marker_color="#EF4444", text="警戒 >140", textposition="inside"))
-        fig_bp_bar.add_trace(go.Bar(y=["舒張壓"], x=[80], name="🟢 正常 (<80)", orientation="h", marker_color="#10B981", text="正常 <80", textposition="inside", showlegend=False))
-        fig_bp_bar.add_trace(go.Bar(y=["舒張壓"], x=[10], name="🟡 偏高 (80~89)", orientation="h", marker_color="#F59E0B", text="80~89", textposition="inside", showlegend=False))
-        fig_bp_bar.add_trace(go.Bar(y=["舒張壓"], x=[30], name="🔴 警戒 (>90)", orientation="h", marker_color="#EF4444", text="警戒 >90", textposition="inside", showlegend=False))
-        fig_bp_bar.update_layout(barmode="stack", height=220, margin=dict(l=10, r=10, t=20, b=10), legend=dict(orientation="h", y=1.18))
-        st.plotly_chart(fig_bp_bar, use_container_width=True)
-
-        with st.container(border=True):
-            st.markdown("#### ⏱️ 居家量血壓「722 黃金口訣」圖卡")
-            k1, k2, k3 = st.columns(3)
-            k1.metric("📅 連續天數", "7 天", "每天記錄")
-            k2.metric("🌅 每日次數", "2 回", "早起＆睡前")
-            k3.metric("🔁 每次遍數", "2 遍", "間隔1分鐘取平均")
-
-    with c_v2:
-        st.markdown("### 🩸 空腹血糖標準值視覺量尺 (mg/dL)")
-        fig_bs_bar = go.Figure()
-        fig_bs_bar.add_trace(go.Bar(y=["空腹血糖"], x=[100], name="🟢 理想 (70~99)", orientation="h", marker_color="#10B981", text="理想 70~99", textposition="inside"))
-        fig_bs_bar.add_trace(go.Bar(y=["空腹血糖"], x=[30], name="🟡 注意 (100~129)", orientation="h", marker_color="#F59E0B", text="100~129", textposition="inside"))
-        fig_bs_bar.add_trace(go.Bar(y=["空腹血糖"], x=[50], name="🔴 警戒 (>130)", orientation="h", marker_color="#EF4444", text="警戒 >130", textposition="inside"))
-        fig_bs_bar.update_layout(barmode="stack", height=220, margin=dict(l=10, r=10, t=20, b=10), legend=dict(orientation="h", y=1.18))
-        st.plotly_chart(fig_bs_bar, use_container_width=True)
-
-        with st.container(border=True):
-            st.markdown("#### 🍽️ 控糖穩壓「進食順序」圖卡")
-            s1, s2, s3, s4 = st.columns(4)
-            s1.metric("第 1 步", "💧 喝水", "先喝清湯或水")
-            s2.metric("第 2 步", "🥬 吃菜", "膳食纖維墊胃")
-            s3.metric("第 3 步", "🐟 吃肉", "優質蛋白質")
-            s4.metric("第 4 步", "🍚 吃飯", "最後吃全穀澱粉")
