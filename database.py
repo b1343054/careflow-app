@@ -74,7 +74,7 @@ def init_db():
     )
     """)
 
-    # 5. 病案隱私查閱稽核紀錄表
+    # 5. 病案隱私查閱稽核紀錄表（回應第 4 組病案隱私保護）
     cur.execute("""
     CREATE TABLE IF NOT EXISTS privacy_audit_logs (
         log_id INTEGER PRIMARY KEY AUTOINCREMENT,
